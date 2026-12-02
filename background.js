@@ -29,7 +29,6 @@ async function handleDownload({ cards, deckName, uploader, extraTextOption }, co
   const zip = new JSZip();
   const failedCards = [];
   let completed = 0;
-  const total = cards.length;
   let safeDeckName = sanitize(deckName); 
   let extraText = extraTextOption || "";
   if (extraText == "DeckName") {
@@ -45,8 +44,13 @@ async function handleDownload({ cards, deckName, uploader, extraTextOption }, co
     quantitiesByName.set(card.name, (quantitiesByName.get(card.name) || 0) + count);
     return { card, count };
   });
+  const total = cardEntries.reduce((sum, { count }) => sum + count, 0);
   const nextCopyByName = new Map();
   const usedFilenames = new Set();
+
+  if (total > 0) {
+    chrome.runtime.sendMessage({ action: "progress", completed, total });
+  }
 
   for (const { card, count } of cardEntries) {
     try {
@@ -62,7 +66,8 @@ async function handleDownload({ cards, deckName, uploader, extraTextOption }, co
             images.push({ url: face.image_uris.png, suffix: `_face${index + 1}` });
           }
         });
-      } else {
+      }
+      if (images.length === 0) {
         failedCards.push(card.name);
         continue;
       }
@@ -70,6 +75,7 @@ async function handleDownload({ cards, deckName, uploader, extraTextOption }, co
       const safeName = sanitize(card.name);
       for (const img of images) {
         const imgResp = await fetch(img.url);
+        if (!imgResp.ok) throw new Error(`卡圖下載失敗：HTTP ${imgResp.status}`);
         img.blob = await imgResp.blob();
       }
 
@@ -88,12 +94,12 @@ async function handleDownload({ cards, deckName, uploader, extraTextOption }, co
         });
       }
       nextCopyByName.set(card.name, copy);
+      completed += count;
     } catch (err) {
       console.warn("下載失敗:", card.name);
       failedCards.push(card.name);
     }
 
-    completed++;
     chrome.runtime.sendMessage({ action: "progress", completed, total });
     await delay(100);
   }
