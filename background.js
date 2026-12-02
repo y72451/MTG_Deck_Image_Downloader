@@ -2,27 +2,16 @@
 import JSZip from './lib/jszip-esm2015.js';
 import { saveZipBlob } from './lib/indexeddb.js';
 
-let extraTextOption;
-let contentTabId = null;
-
 // 合併所有訊息監聽器
-chrome.runtime.onMessage.addListener(async (message, sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   console.log("Background 收到訊息:", message.action);
   
   if (message.action === "deck_ready") {
     console.log("準備開始下載");
-    const { cards, deckName, uploader } = message;
-    contentTabId = sender?.tab?.id || contentTabId;
-    await handleDownload(cards, deckName, uploader);
-  }
-  else if (message.action === "start_fetch") {
-    extraTextOption = message.extraTextOption || null;
-    contentTabId = sender?.tab?.id || contentTabId;
-
-    // 保險起見，也寫入 storage
-    chrome.storage.local.set({ extraTextOption });
-
-    console.log("儲存 extraTextOption:", extraTextOption);
+    handleDownload(message, sender.tab?.id).catch(err => {
+      console.error("無法下載牌組：", err);
+    });
+    sendResponse({ ok: true });
   }
   else if (message.action === "keep_alive") {
     sendResponse({ status: "ok" });
@@ -36,21 +25,30 @@ chrome.runtime.onMessage.addListener(async (message, sender, sendResponse) => {
   }
 });
 
-async function handleDownload(cards, deckName, uploader) {
+async function handleDownload({ cards, deckName, uploader, extraTextOption }, contentTabId) {
   const zip = new JSZip();
   const failedCards = [];
   let completed = 0;
   const total = cards.length;
   let safeDeckName = sanitize(deckName); 
-  const stored = await chrome.storage.local.get("extraTextOption");
-  let extraText = stored.extraTextOption || extraTextOption || "";
+  let extraText = extraTextOption || "";
   if (extraText == "DeckName") {
     extraText = deckName
   }
   else if (extraText == "Uploader") {
     extraText = uploader
   }
-  for (const card of cards) {
+  const extraSuffix = extraText ? `_${sanitize(extraText)}` : "";
+  const quantitiesByName = new Map();
+  const cardEntries = cards.map(card => {
+    const count = Math.max(card.quantity || 1, 1);
+    quantitiesByName.set(card.name, (quantitiesByName.get(card.name) || 0) + count);
+    return { card, count };
+  });
+  const nextCopyByName = new Map();
+  const usedFilenames = new Set();
+
+  for (const { card, count } of cardEntries) {
     try {
       const res = await fetch(`https://api.scryfall.com/cards/${card.scryfall_id}`);
       const data = await res.json();
@@ -69,22 +67,27 @@ async function handleDownload(cards, deckName, uploader) {
         continue;
       }
 
+      const safeName = sanitize(card.name);
       for (const img of images) {
         const imgResp = await fetch(img.url);
-        const blob = await imgResp.blob();
-        const safeName = sanitize(card.name);
-        const baseFilename = extraText
-          ? `${safeName}${img.suffix || ""}_${extraText}`
-          : `${safeName}${img.suffix || ""}`;
-        const count = Math.max(card.quantity || 1, 1);
-        for (let i = 1; i <= count; i++) {
-          const filename =
-            count === 1
-              ? `${baseFilename}.png`
-              : `${baseFilename}_${i}.png`;
-          zip.file(filename, blob);
-        }
+        img.blob = await imgResp.blob();
       }
+
+      let copy = nextCopyByName.get(card.name) ?? (quantitiesByName.get(card.name) > 1 ? 1 : 0);
+      for (let i = 0; i < count; i++) {
+        let filenames;
+        do {
+          const copySuffix = copy === 0 ? "" : `_${copy}`;
+          filenames = images.map(img => `${safeName}${img.suffix}${extraSuffix}${copySuffix}.png`);
+          copy++;
+        } while (filenames.some(filename => usedFilenames.has(filename.toLowerCase())));
+
+        filenames.forEach((filename, index) => {
+          zip.file(filename, images[index].blob);
+          usedFilenames.add(filename.toLowerCase());
+        });
+      }
+      nextCopyByName.set(card.name, copy);
     } catch (err) {
       console.warn("下載失敗:", card.name);
       failedCards.push(card.name);
