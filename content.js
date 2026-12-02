@@ -1,9 +1,23 @@
 
-chrome.runtime.onMessage.addListener((message) => {
+// 手動注入與 manifest 自動注入可能在同一分頁先後執行。
+var deckMessageListener;
+if (!deckMessageListener) {
+  deckMessageListener = handleDeckMessage;
+  chrome.runtime.onMessage.addListener(deckMessageListener);
+}
+
+function handleDeckMessage(message, sender, sendResponse) {
   console.log("Content get msg:"+message.action);
     
   if (message.action === "start_fetch") {
-    fetchDeckData(); // 只有在收到來自 popup 的請求時才執行
+    fetchDeckData(message.extraTextOption).then(
+      () => sendResponse({ ok: true }),
+      err => {
+        console.error("讀取牌組失敗：", err);
+        sendResponse({ ok: false, error: "讀取牌組失敗，請確認牌組可正常開啟後再試。" });
+      }
+    );
+    return true;
   }
   else if (message.action === "ZIP_BUILDING") {
     // 顯示提示：正在壓縮中
@@ -12,46 +26,44 @@ chrome.runtime.onMessage.addListener((message) => {
   else if (message.action === "ZIP_READY") {
     stopPingBackground();
   }
-});
-
-
-
-async function fetchDeckData() {
-  const url = window.location.href;
-  let deckInfo = null;
-  console.log("解析網址:" + url);
-  if (url.includes("moxfield.com/decks/")) {
-    deckInfo = await fetchFromMoxfield(url);
-  } else if (url.includes("archidekt.com/decks/")) {
-    deckInfo = await fetchFromArchidekt(url);
-  } else {
-    alert("不支援的網站");
-    return;
-  }
-
-  if (deckInfo) {
-    const { cards, deckName, uploader } = deckInfo;
-    chrome.runtime.sendMessage({
-      action: "deck_ready",
-      deckName,
-      cards,
-      uploader,
-    });
-    //console.log("content:送出牌組資訊");
-  }
 }
-async function fetchFromMoxfield(url) {
+
+
+
+async function fetchDeckData(extraTextOption) {
+  const { protocol, hostname, pathname } = window.location;
+  let deckInfo;
+  if (protocol === "https:" && hostname === "moxfield.com") {
+    deckInfo = await fetchFromMoxfield(pathname);
+  } else if (protocol === "https:" && hostname === "archidekt.com") {
+    deckInfo = await fetchFromArchidekt(pathname);
+  } else {
+    throw new Error("不支援的網站");
+  }
+
+  if (!deckInfo.deckName) {
+    throw new Error("牌組資料缺少名稱");
+  }
+
+  const result = await chrome.runtime.sendMessage({
+    action: "deck_ready",
+    ...deckInfo,
+    extraTextOption,
+  });
+  if (!result?.ok) throw new Error("背景程式未接受牌組資料");
+}
+async function fetchFromMoxfield(pathname) {
   console.log("讀取moxfield");
-  const match = url.match(/\/decks\/([a-zA-Z0-9_-]+)/);
+  const match = pathname.match(/^\/decks\/([a-zA-Z0-9_-]+)(?:\/|$)/);
   if (!match) {
-    alert("無法識別 Moxfield 牌組 ID");
-    return null;
+    throw new Error("無法識別 Moxfield 牌組 ID");
   }
 
   const deckId = match[1];
   const apiUrl = `https://api2.moxfield.com/v2/decks/all/${deckId}`;
 
   const res = await fetch(apiUrl);
+  if (!res.ok) throw new Error(`Moxfield HTTP ${res.status}`);
   const data = await res.json();
   //console.log(data);
 
@@ -75,18 +87,18 @@ async function fetchFromMoxfield(url) {
   };
 }
 
-async function fetchFromArchidekt(url) {
+async function fetchFromArchidekt(pathname) {
   console.log("讀取Archidekt");
-  const match = url.match(/\/decks\/(\d+)/);
+  const match = pathname.match(/^\/decks\/(\d+)(?:\/|$)/);
   if (!match) {
-    alert("無法識別 Archidekt 牌組 ID");
-    return null;
+    throw new Error("無法識別 Archidekt 牌組 ID");
   }
 
   const deckId = match[1];
   const apiUrl = `https://archidekt.com/api/decks/${deckId}/`;
 
   const res = await fetch(apiUrl);
+  if (!res.ok) throw new Error(`Archidekt HTTP ${res.status}`);
   const data = await res.json();
   //console.log(data);
   const cards = [];
@@ -107,7 +119,7 @@ async function fetchFromArchidekt(url) {
   };
 }
 
-let pingIntervalId = null;
+var pingIntervalId;
 
 function startPingBackgroundWhileZipping() {
   console.log("startPingBackgroundWhileZipping");
