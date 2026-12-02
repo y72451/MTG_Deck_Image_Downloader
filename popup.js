@@ -89,6 +89,18 @@ document.addEventListener("DOMContentLoaded", async () => {
 
 });
 
+async function requestDeck(tabId, extraTextOption) {
+  const message = { action: "start_fetch", extraTextOption };
+  const options = { frameId: 0 };
+  try {
+    return await chrome.tabs.sendMessage(tabId, message, options);
+  } catch (err) {
+    if (!err.message.includes("Receiving end does not exist")) throw err;
+  }
+
+  await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
+  return chrome.tabs.sendMessage(tabId, message, options);
+}
 
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -99,13 +111,33 @@ document.addEventListener("DOMContentLoaded", () => {
   
 
   fetchButton.addEventListener("click", async () => {
-    console.log("clicked")
-    const { status, zipName } = await getZipStatus();
-    if (!status) {
+    fetchButton.disabled = true;
+    try {
+      const { status } = await getZipStatus();
+      if (status) return;
+
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      chrome.tabs.sendMessage(tab.id, { action: "start_fetch" });
-      const extraTextOption = getExtraTextOption();
-      chrome.runtime.sendMessage({ action: "start_fetch", extraTextOption });
+      const url = new URL(tab?.url || "about:blank");
+      progressContainer.style.display = "block";
+      progressFill.style.width = "0%";
+      if (tab?.id == null || url.protocol !== "https:" ||
+          !["moxfield.com", "archidekt.com"].includes(url.hostname) ||
+          !url.pathname.startsWith("/decks/")) {
+        updateProgressLabel("請先開啟 Moxfield 或 Archidekt 的牌組頁面。");
+        return;
+      }
+
+      updateProgressLabel("正在讀取牌組...");
+      const result = await requestDeck(tab.id, getExtraTextOption());
+      if (!result?.ok) {
+        updateProgressLabel(result?.error || "讀取牌組失敗，請重新整理牌組頁面後再試。");
+      }
+    } catch (err) {
+      console.error("無法啟動牌組下載：", err);
+      progressContainer.style.display = "block";
+      updateProgressLabel("無法連線到牌組頁面，請重新整理後再試。");
+    } finally {
+      fetchButton.disabled = false;
     }
 
 
@@ -176,7 +208,6 @@ async function downloadZip(deckName) {
 function clearZipStatus()
 {
 	chrome.storage.local.remove(["zipStatus", "zipName"]);
-  chrome.storage.local.remove("extraTextOption");
   
 }
 
